@@ -2,15 +2,17 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from importlib.metadata import version
+from typing import Literal
 import uuid
 import numpy as np
 from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.preprocessing import normalize
 from threadpoolctl import threadpool_limits
 from .schemas import Result, VTError
 from .execution_context import report_stage
 
 def versions():
-    return {"eigenlens": "0.1.0", "numpy": version("numpy"), "scikit-learn": version("scikit-learn")}
+    return {"eigenlens": "0.1.1", "numpy": version("numpy"), "scikit-learn": version("scikit-learn")}
 
 def example(r, **extra):
     return {"id": r.id, "parent_id": r.parent_id, "text": (r.text or "")[:1000], **extra}
@@ -60,10 +62,10 @@ class RecordVectorizer(CountVectorizer):
         return per_record
 
 
-def topics(data, clusters, representation="bertopic", op_id="topics", run_id=None,
-           top_n=10, stop_words="english", ngram_max=1):
-    if representation != "bertopic":
-        raise VTError("Supported topic representation: bertopic")
+def topics(data, clusters, representation: Literal["bertopic", "tfidf"] = "bertopic",
+           op_id="topics", run_id=None, top_n=10, stop_words="english", ngram_max=1):
+    if representation not in {"bertopic", "tfidf"}:
+        raise VTError("Supported topic representations: bertopic, tfidf")
     if not 1 <= top_n <= 100:
         raise VTError("top_n must be 1..100")
     if type(ngram_max) is not int or not 1 <= ngram_max <= 3:
@@ -71,12 +73,60 @@ def topics(data, clusters, representation="bertopic", op_id="topics", run_id=Non
     mapping = validate_clusters(data, clusters)
     ids = sorted(set(mapping.values()))
     empty = sum(not (r.text or "").strip() for r in data.records)
+    boundary = "vectorrecordboundary" + data.fingerprint
+    while any(boundary in (r.text or "") for r in data.records):
+        boundary += "x"
+    vectorizer = RecordVectorizer(boundary, stop_words=stop_words, ngram_range=(1, ngram_max))
+    if representation == "tfidf":
+        grouped = {cid: [] for cid in ids}
+        for r in data.records:
+            grouped[mapping[r.id]].append(r.text or "")
+        class_docs = [f" {boundary} ".join(grouped[cid]) for cid in ids]
+        try:
+            report_stage('tfidf', 'Extracting topic phrases with cluster c-TF-IDF from existing clusters',
+                         records=len(data.records), groups=len(ids))
+            with threadpool_limits(limits=1):
+                counts = vectorizer.fit_transform(class_docs)
+                if counts.shape[1] == 0 or counts.nnz == 0:
+                    raise ValueError("empty vocabulary")
+                names = vectorizer.get_feature_names_out()
+                frequency = np.asarray(counts.sum(axis=0), dtype=np.float64).ravel()
+                average = float(np.asarray(counts.sum(axis=1), dtype=np.float64).mean())
+                idf = np.log1p(average / np.maximum(frequency, 1.0))
+                scores = normalize(counts.astype(np.float64, copy=True), norm="l1", axis=1, copy=False).tocsr()
+                scores.data *= idf[scores.indices]
+            report_stage('summarizing_topics', 'Mapping topic phrases back to the original clusters', groups=len(ids))
+            rows = []
+            for i, cid in enumerate(ids):
+                start, end = scores.indptr[i], scores.indptr[i + 1]
+                ranked = sorted(
+                    ((float(w), str(names[col])) for col, w in zip(scores.indices[start:end], scores.data[start:end])
+                     if names[col] and w > 0),
+                    key=lambda item: (-item[0], item[1]),
+                )[:top_n]
+                rows.append({"cluster_id": cid, "terms": [{"term": term, "weight": weight} for weight, term in ranked]})
+            vocabulary_status = "ok"
+        except ValueError as exc:
+            if "empty vocabulary" not in str(exc):
+                raise
+            rows = [{"cluster_id": cid, "terms": []} for cid in ids]
+            vocabulary_status = "empty_vocabulary"
+        result = base(data, "topics", op_id, {"representation": "tfidf", "top_n": top_n,
+                      "stop_words": stop_words, "max_features": 20000, "ngram_range": [1, ngram_max],
+                      "clustering_source": "existing DBSCAN assignments", "weighting": "ClassTfidf"},
+                      {"topics": rows, "vocabulary_status": vocabulary_status, "clustering_result_id": clusters.result_id},
+                      rows, clusters.example_rows, run_id, {"missing_text": empty})
+        result.processed = len(data.records) - empty
+        return result
     report_stage('loading_bertopic', 'Loading BERTopic and preparing topic extraction', records=len(data.records))
-    from bertopic import BERTopic
-    from bertopic.backend import BaseEmbedder
-    from bertopic.cluster import BaseCluster
-    from bertopic.dimensionality import BaseDimensionalityReduction
-    from bertopic.vectorizers import ClassTfidfTransformer
+    try:
+        from bertopic import BERTopic
+        from bertopic.backend import BaseEmbedder
+        from bertopic.cluster import BaseCluster
+        from bertopic.dimensionality import BaseDimensionalityReduction
+        from bertopic.vectorizers import ClassTfidfTransformer
+    except ImportError as exc:
+        raise VTError('BERTopic topic representation requires the optional topics extra; install eigenlens[topics] or pass representation="tfidf"') from exc
     from scipy.sparse import diags
 
     class ScalarSafeCtfidf(ClassTfidfTransformer):
@@ -92,10 +142,6 @@ def topics(data, clusters, representation="bertopic", op_id="topics", run_id=Non
                 idf *= multiplier
             self._idf_diag = diags(idf, offsets=0, shape=(1, 1), format="csr")
             return self
-    boundary = "vectorrecordboundary" + data.fingerprint
-    while any(boundary in (r.text or "") for r in data.records):
-        boundary += "x"
-    vectorizer = RecordVectorizer(boundary, stop_words=stop_words, ngram_range=(1, ngram_max))
     # Manual BERTopic uses existing DBSCAN labels and supplied embeddings. No model download,
     # UMAP fit, HDBSCAN fit or topic reassignment occurs in this operation.
     model = BERTopic(embedding_model=BaseEmbedder(), umap_model=BaseDimensionalityReduction(),

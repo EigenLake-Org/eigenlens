@@ -14,6 +14,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
+from . import __version__
 from .config import Config
 from .service import Service
 from .schemas import Record, Operation, Execution, VTError
@@ -27,7 +28,7 @@ def build_server(service, host="127.0.0.1", port=8000):
                      transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
                         allowed_hosts=["127.0.0.1:*", "localhost:*", "service:*", "worker:*", "testserver"],
                         allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://service:*", "http://worker:*"]))
-    server._mcp_server.version = "0.1.0"
+    server._mcp_server.version = __version__
     async def invoke(method, *args):
         try:
             return await asyncio.to_thread(getattr(service, method), principal.get(), *args)
@@ -92,7 +93,7 @@ def build_server(service, host="127.0.0.1", port=8000):
         return await invoke("get_result_page", result_id, cursor, limit)
     @server.custom_route("/health", methods=["GET"])
     async def health(request):
-        return JSONResponse({"status": "ok", "server_version": "0.1.0", "supervisor_alive": service.supervisor.thread.is_alive(), "workers": service.config.limits.max_jobs})
+        return JSONResponse({"status": "ok", "server_version": __version__, "supervisor_alive": service.supervisor.thread.is_alive(), "workers": service.config.limits.max_jobs})
     @server.custom_route("/ingress/{artifact_name}", methods=["POST", "DELETE"])
     async def ingress(request):
         """Stream bounded JSONL into the authenticated caller's staging directory."""

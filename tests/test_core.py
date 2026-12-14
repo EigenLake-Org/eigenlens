@@ -140,3 +140,107 @@ def test_bertopic_one_word_vocabulary():
     assert themes.processed == 33
     assert themes.summary_data['vocabulary_status'] == 'ok'
     assert all(row['terms'][0]['term'] == 'atm' for row in themes.rows)
+
+
+def test_tfidf_topics_preserve_boundaries_ids_and_skip_bertopic(monkeypatch):
+    import json
+    import sys
+    from eigenlens.execution_context import progress_reporter
+
+    monkeypatch.setitem(sys.modules, "bertopic", None)
+    data = fixture_data()
+    for i, record in enumerate(data.records):
+        record.text = ["cash withdrawal", "card payment"][i] if i < 2 else None
+    events = []
+    with progress_reporter(events.append):
+        results = vt.analyze(data, [
+            {"id": "groups", "type": "cluster"},
+            {"id": "themes", "type": "topics", "clusters_from": "groups",
+             "representation": "tfidf", "parameters": {"ngram_max": 2, "top_n": 5}},
+        ])
+    themes = results["themes"]
+    terms = {t["term"] for row in themes.rows for t in row["terms"]}
+    assert {"cash withdrawal", "card payment"} <= terms
+    assert "withdrawal card" not in terms
+    assert not any("vectorrecordboundary" in term for term in terms)
+    assert themes.effective_parameters["representation"] == "tfidf"
+    assert themes.effective_parameters["ngram_range"] == [1, 2]
+    assert themes.versions["eigenlens"] == "0.1.1"
+    assert "bertopic" not in themes.versions
+    assert themes.processed == 2
+    assert {"tfidf", "summarizing_topics"} <= {e["stage"] for e in events}
+    assert all(len(row["terms"]) <= 5 for row in themes.rows)
+    json.dumps(themes.model_dump(), allow_nan=False)
+
+    groups = vt.cluster(data)
+    for i, (record, assignment) in enumerate(zip(data.records, groups.rows)):
+        cid = 8 if i < 10 else 42 if i < 32 else -1
+        assignment["cluster_id"] = cid
+        record.text = "card payment" if cid == 8 else "cash withdrawal" if cid == 42 else "unusual export"
+    non_contiguous = vt.topics(data, groups, representation="tfidf", ngram_max=2)
+    by_id = {row["cluster_id"]: {term["term"] for term in row["terms"]} for row in non_contiguous.rows}
+    assert [row["cluster_id"] for row in non_contiguous.rows] == [-1, 8, 42]
+    assert "card payment" in by_id[8]
+    assert "cash withdrawal" in by_id[42]
+    assert "unusual export" in by_id[-1]
+    with pytest.raises(vt.VTError, match="representation=\"tfidf\""):
+        vt.topics(data, groups, representation="bertopic")
+
+
+def test_tfidf_empty_single_word_partial_and_invalid_representation():
+    import json
+
+    data = fixture_data()
+    for i, record in enumerate(data.records):
+        record.text = "the and" if i == 0 else None
+    groups = vt.cluster(data)
+    empty = vt.topics(data, groups, representation="tfidf")
+    assert empty.summary_data["vocabulary_status"] == "empty_vocabulary"
+    assert empty.skipped["missing_text"] == 32
+    assert empty.processed == 1
+    assert all(row["terms"] == [] for row in empty.rows)
+
+    for record in data.records:
+        record.text = "ATM"
+    single = vt.topics(data, groups, representation="tfidf")
+    assert single.processed == 33
+    assert single.summary_data["vocabulary_status"] == "ok"
+    assert all(row["terms"] and row["terms"][0]["term"] == "atm" and row["terms"][0]["weight"] > 0 for row in single.rows)
+
+    for i, record in enumerate(data.records):
+        record.text = "card" if i == 0 else None
+    partial = vt.topics(data, groups, representation="tfidf")
+    assert partial.summary_data["vocabulary_status"] == "ok"
+    non_empty_rows = [row for row in partial.rows if row["terms"]]
+    assert len(non_empty_rows) == 1
+    assert non_empty_rows[0]["terms"][0]["term"] == "card"
+    assert non_empty_rows[0]["terms"][0]["weight"] > 0
+    json.dumps(partial.model_dump(), allow_nan=False)
+
+    with pytest.raises(vt.VTError, match="representation"):
+        vt.topics(data, groups, representation="invalid")
+    with pytest.raises(ValueError):
+        plan([{"id": "groups", "type": "cluster"},
+              {"id": "themes", "type": "topics", "clusters_from": "groups", "representation": "invalid"}])
+
+
+def test_version_alignment_and_cache_identity_without_bertopic(monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+    import eigenlens.cache as cache
+
+    assert vt.__version__ == "0.1.1"
+    real_version = cache.version
+
+    def fake_version(name):
+        if name == "bertopic":
+            raise PackageNotFoundError("bertopic")
+        return real_version(name)
+
+    cache.engine_identity.cache_clear()
+    monkeypatch.setattr(cache, "version", fake_version)
+    try:
+        ident = cache.engine_identity()
+        assert ident["versions"]["bertopic"] == "not-installed"
+        assert ident["versions"]["numpy"]
+    finally:
+        cache.engine_identity.cache_clear()

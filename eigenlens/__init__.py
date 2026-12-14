@@ -5,7 +5,7 @@ from .records import InMemory
 from .operators import cluster, topics
 from .backends import LocalBackend
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 def from_records(records, name="memory", limits=None):
     return Dataset(InMemory(records, name), limits=limits)

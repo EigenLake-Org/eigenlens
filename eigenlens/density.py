@@ -17,13 +17,14 @@ from .execution_context import numeric_threads, report_stage
 
 def dbscan_search(data, op_id="clusters", run_id=None, pca_components=50,
                   eps_values=None, min_samples_values=None, max_noise_ratio=.7,
-                  silhouette_sample_size=4000, random_state=42, label_field=None):
+                  silhouette_sample_size=4000, random_state=42, label_field=None,
+                  bounded_neighbors=False):
     eps_values = [round(.3 + .05*i, 2) for i in range(11)] if eps_values is None else eps_values
     min_samples_values = [5, 10, 15] if min_samples_values is None else min_samples_values
     params = dict(pca_components=pca_components, eps_values=eps_values,
                   min_samples_values=min_samples_values, max_noise_ratio=max_noise_ratio,
                   silhouette_sample_size=silhouette_sample_size, random_state=random_state,
-                  label_field=label_field)
+                  label_field=label_field, bounded_neighbors=bounded_neighbors)
     Parameters(**params)  # SDK calls get the same validation as MCP calls.
     if len(eps_values) * len(min_samples_values) > 64:
         raise VTError("DBSCAN search is limited to 64 parameter combinations")
@@ -32,12 +33,12 @@ def dbscan_search(data, op_id="clusters", run_id=None, pca_components=50,
     n, dim = x.shape
     if n < 3 or np.any(np.linalg.norm(x, axis=1) == 0):
         raise VTError("DBSCAN requires at least three nonzero vectors")
-    # sklearn DBSCAN can retain a dense neighborhood graph in the worst case.
-    reserve = x.nbytes * 8 + n*n*24 + min(n, silhouette_sample_size)**2*8
+    # Unbounded sklearn DBSCAN can retain a dense neighborhood graph in the worst case.
+    sample_bytes = min(n, silhouette_sample_size)**2*8
+    reserve = x.nbytes * 8 + (0 if bounded_neighbors else n*n*24) + sample_bytes
     if reserve > data.limits.max_working_bytes:
         raise VTError("DBSCAN worst-case memory exceeds max_working_bytes; sample fewer records or explicitly raise the budget")
     # Retain at most one silhouette subset matrix, never all n-by-n distances.
-    sample_bytes = min(n, silhouette_sample_size)**2*8
     cache_distances = reserve + sample_bytes <= data.limits.max_working_bytes
     graph_budget = data.limits.max_working_bytes - reserve - (sample_bytes if cache_distances else 0)
     with threadpool_limits(limits=numeric_threads()):
@@ -71,6 +72,8 @@ def dbscan_search(data, op_id="clusters", run_id=None, pca_components=50,
             else:
                 neighborhoods = vstack(parts, format="csr")
             del parts, part, neighbors
+        if bounded_neighbors and neighborhoods is None:
+            raise VTError("Neighborhood graph exceeds working-memory budget")
         distances, distance_indices = None, None
         search_input = neighborhoods if neighborhoods is not None else reduced
         search, best, best_labels = [], None, None

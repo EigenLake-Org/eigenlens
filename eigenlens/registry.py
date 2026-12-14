@@ -1,11 +1,13 @@
 """Portable operation validation and dependency ordering."""
 from .schemas import Operation, Limits, VTError
 
-DBSCAN_PARAMS = {"pca_components", "eps_values", "min_samples_values", "max_noise_ratio", "silhouette_sample_size", "random_state", "label_field"}
+DBSCAN_PARAMS = {"pca_components", "eps_values", "min_samples_values", "max_noise_ratio", "silhouette_sample_size", "random_state", "label_field", "bounded_neighbors"}
+TOPIC_PARAMS = {"top_n", "stop_words", "ngram_max"}
 REGISTRY = {
     "cluster": {"algorithm":"dbscan_search", "fields":{"vector"}, "params":DBSCAN_PARAMS,
                 "algorithms":{"dbscan_search":DBSCAN_PARAMS}},
-    "topics": {"algorithm":"bertopic", "fields":{"vector", "text"}, "params":{"top_n", "stop_words", "ngram_max"}},
+    "topics": {"algorithm":"bertopic", "fields":{"vector", "text"}, "params":TOPIC_PARAMS,
+               "representations":{"bertopic", "tfidf"}},
 }
 
 def plan(operations, backend="auto", limits=None):
@@ -36,6 +38,8 @@ def plan(operations, backend="auto", limits=None):
                 raise VTError("clusters_from must reference a cluster operation in this plan")
         if o.representation and o.type != "topics":
             raise VTError("representation applies only to topics")
+        if o.representation and o.representation not in spec.get("representations", set()):
+            raise VTError(f"Supported topic representations: {sorted(spec.get('representations', set()))}")
     ordered, pending = [], list(ops)
     while pending:
         ready = [o for o in pending if not o.clusters_from or o.clusters_from in {v.id for v in ordered}]

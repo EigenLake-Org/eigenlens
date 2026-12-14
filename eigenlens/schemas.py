@@ -58,6 +58,7 @@ class Parameters(Contract):
     max_noise_ratio: float | None = Field(default=None, gt=0, le=1)
     silhouette_sample_size: int | None = Field(default=None, ge=3, le=4000)
     label_field: str | None = Field(default=None, min_length=1, max_length=128)
+    bounded_neighbors: bool | None = None
     @field_validator("eps_values")
     @classmethod
     def positive_eps(cls, values):
@@ -79,7 +80,7 @@ class Operation(Contract):
     algorithm: str | None = None
     parameters: Parameters = Field(default_factory=Parameters)
     clusters_from: str | None = None
-    representation: Literal["bertopic"] | None = None
+    representation: Literal["bertopic", "tfidf"] | None = None
 
 class Execution(Contract):
     mode: Literal["async", "sync"] = "async"

@@ -127,4 +127,22 @@ def test_neighbor_cache_falls_back_within_memory_budget():
     result=vt.analyze(data,[operation()])['groups']
     assert result.effective_parameters['distance_cache']=='silhouette_subset'
     assert result.effective_parameters['neighborhood_cache']=='disabled_memory_budget'
+    assert result.effective_parameters['bounded_neighbors'] is False
     assert result.rows==vt.analyze(fixture_data(),[operation()])['groups'].rows
+
+
+def test_bounded_neighbors_enforces_memory_budget_without_dense_fallback():
+    baseline=vt.analyze(fixture_data(),[operation()])['groups']
+    bounded=vt.analyze(fixture_data(limits=Limits(max_working_bytes=60000)),[operation(bounded_neighbors=True)])['groups']
+    assert bounded.effective_parameters['bounded_neighbors'] is True
+    assert bounded.effective_parameters['neighborhood_cache']=='radius_graph'
+    assert bounded.versions['eigenlens']=='0.1.1'
+    assert bounded.rows==baseline.rows
+
+    for tight_budget in (35000, 16000):
+        tight=fixture_data(limits=Limits(max_working_bytes=tight_budget))
+        with pytest.raises(VTError, match="Neighborhood graph exceeds working-memory budget"):
+            vt.analyze(tight,[operation(bounded_neighbors=True)])
+
+    with pytest.raises(VTError, match="Unsupported"):
+        plan([operation(), {"id":"t","type":"topics","clusters_from":"groups","parameters":{"bounded_neighbors":True}}])
